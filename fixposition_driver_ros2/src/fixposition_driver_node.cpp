@@ -13,6 +13,7 @@
 
 /* LIBC/STL */
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
@@ -38,6 +39,56 @@ namespace fixposition {
 
 using namespace fpsdk::common;
 using namespace fpsdk::common::parser;
+
+namespace {
+
+// Uninitialized fusion publishes ECEF origin with an identity orientation.
+// That check is only meaningful before ConvertToEnu. Afterwards the same
+// numbers are a real pose: the robot at the ENU datum, heading north.
+bool IsNullFusionPose(const OdometryData& data) {
+    const auto& p = data.pose.position;
+    const auto& q = data.pose.orientation;
+    const bool origin = std::abs(p.x()) < 1e-3 && std::abs(p.y()) < 1e-3 && std::abs(p.z()) < 1e-3;
+    const bool ident = std::abs(q.x()) < 1e-6 && std::abs(q.y()) < 1e-6 && std::abs(q.z()) < 1e-6 &&
+                       std::abs(std::abs(q.w()) - 1.0) < 1e-6;
+    return origin && ident;
+}
+
+// 2.5D edge from the same sample as /fixposition/odometry_enu_smooth.
+// Perception aliases odom_base → base_vrtk_link onto odom → vrtk_link
+// and drops the GNSS copy on those Nav2 frames.
+// Caller has already rejected the uninitialized ECEF pose.
+void FlattenHorizontal(geometry_msgs::msg::Transform& t) {
+    const auto& q = t.rotation;
+    const double yaw = std::atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z));
+    t.translation.z = 0.0;
+    t.rotation.x = 0.0;
+    t.rotation.y = 0.0;
+    t.rotation.z = std::sin(yaw * 0.5);
+    t.rotation.w = std::cos(yaw * 0.5);
+}
+
+void SendFusion2dEdge(tf2_ros::TransformBroadcaster& br, const OdometryData& data) {
+    if (!data.valid) {
+        return;
+    }
+    const auto& q = data.pose.orientation;
+    const double yaw = std::atan2(2.0 * (q.w() * q.z() + q.x() * q.y()), 1.0 - 2.0 * (q.y() * q.y() + q.z() * q.z()));
+    geometry_msgs::msg::TransformStamped tf;
+    tf.header.stamp = fpsdk::ros2::utils::ConvTime(data.stamp);
+    tf.header.frame_id = "odom_base";
+    tf.child_frame_id = "base_vrtk_link";
+    tf.transform.translation.x = data.pose.position.x();
+    tf.transform.translation.y = data.pose.position.y();
+    tf.transform.translation.z = 0.0;
+    tf.transform.rotation.x = 0.0;
+    tf.transform.rotation.y = 0.0;
+    tf.transform.rotation.z = std::sin(yaw * 0.5);
+    tf.transform.rotation.w = std::cos(yaw * 0.5);
+    br.sendTransform(tf);
+}
+
+}  // namespace
 
 FixpositionDriverNode::FixpositionDriverNode(std::shared_ptr<rclcpp::Node> nh,
                                              const DriverParams& params) /* clang-format off */ :
@@ -136,11 +187,17 @@ bool FixpositionDriverNode::StartNode() {
             ProcessOdometryData(odometry_data);
             fusion_epoch_data_.CollectFpaOdomsh(odomsh_payload);
 
-            // Convert message to ENU
-            if (ecef_enu0_tf_) {
+            // Convert message to ENU. enu_smooth is absent while fusion is
+            // uninitialized (no ECEF→ENU0, or the pose is still the origin
+            // with an identity orientation). Do not invent that pose.
+            // Null is judged on the ECEF sample. ConvertToEnu turns the
+            // earth's center into a huge ENU vector, and a real robot
+            // sitting on the ENU datum is also near (0, 0, 0).
+            if (ecef_enu0_tf_ && !IsNullFusionPose(odometry_data)) {
                 bool enu_valid = odometry_data.ConvertToEnu(*ecef_enu0_tf_);
                 if (enu_valid) {
                     PublishOdometryData(odometry_data, odometry_enu_smooth_pub_);
+                    SendFusion2dEdge(*tf_br_, odometry_data);
                 }
             }
         });
@@ -714,6 +771,10 @@ void FixpositionDriverNode::PublishNav2Tf() {
     tfs_odom.header.frame_id = "map";
     tfs_odom.child_frame_id = "odom";
     tfs_odom.transform = tf2::toMsg(tf_combined);
+    // Perception bakes /nonground_obstacles_odom with the 2.5D fusion edge
+    // (odom z = 0 at vrtk). Full ENU height puts map and odom on different
+    // planes, and STVL then rejects the cloud in one of them.
+    FlattenHorizontal(tfs_odom.transform);
     tf_br_->sendTransform(tfs_odom);
 
     // Publish odom -> vrtk_link
@@ -722,6 +783,7 @@ void FixpositionDriverNode::PublishNav2Tf() {
     tf_odom_base.header.frame_id = "odom";
     tf_odom_base.child_frame_id = "vrtk_link";
     tf_odom_base.transform = tf2::toMsg(tf_ENU0POISH);
+    FlattenHorizontal(tf_odom_base.transform);
     tf_br_->sendTransform(tf_odom_base);
 
     // Publish WGS84 datum
